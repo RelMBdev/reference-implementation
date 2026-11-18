@@ -425,59 +425,53 @@ int reshapeTensor(std::string& dest, std::string& src, int& nmodes, int64_t*& ex
   return 0;
 }
 
-int scaleWithDenominatorsPart1(std::string& uuid, int& n_occ, int& n_vir){
+// Divide a distributed tensor by a diagonal sum, see TAPP_divide_by_diagonal_sum.
+// Part 1: rank 0 sends the operation, the tensor, its data type, the vector lengths and,
+// for each tensor index, the vector it uses. Workers then allocate the vectors.
+int divideByDiagonalSumPart1(std::string& uuid, int& datatype, std::vector<int64_t>& vec_len, std::vector<int>& vec_of_mode){
   int rootRank = 0;
   int rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  
+
   if(rank == rootRank){
-    std::string message = "scaleWithDenominators";
+    std::string message = "divideByDiagonalSum";
     mpiBroadcastString(message);
   }
 
   mpiBroadcastString(uuid);
-  mpiBroadcastInt(n_occ);
-  mpiBroadcastInt(n_vir);
-  
-  //worker prepares to receive denominators
+  mpiBroadcastInt(datatype);
+
+  int nvec = (rank == rootRank) ? (int)vec_len.size() : 0;
+  mpiBroadcastInt(nvec);
+  vec_len.resize(nvec);
+  if(nvec > 0) MPI_Bcast(vec_len.data(), nvec, MPI_INT64_T, rootRank, MPI_COMM_WORLD);
+
+  int nmode = (rank == rootRank) ? (int)vec_of_mode.size() : 0;
+  mpiBroadcastInt(nmode);
+  vec_of_mode.resize(nmode);
+  if(nmode > 0) MPI_Bcast(vec_of_mode.data(), nmode, MPI_INT, rootRank, MPI_COMM_WORLD);
+
+  //workers prepare to receive the vectors
   if(rank == rootRank) waitWorkersFinished();
   return 0;
 }
 
-int scaleWithDenominatorsPart2(int& n_occ, int& n_vir, void* eps_occ, void* eps_vir, void* eps_ijk, int& datatype){
+// Part 2: rank 0 sends the vectors (vecs[v] of length vec_len[v]), the nmode weights and the
+// shift, all in the tensor's data type (1: double, 3: complex double).
+int divideByDiagonalSumPart2(int datatype, const std::vector<int64_t>& vec_len, int nmode,
+                             void** vecs, void* weights, void* shift){
   int rootRank = 0;
   int rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  
-  mpiBroadcastInt(n_occ);
-  mpiBroadcastInt(n_vir);
-  mpiBroadcastInt(datatype);
-	if(datatype == 1){ 
-	  if(n_occ > 0){ 
-			double* data1 = static_cast<double*>(eps_occ);
-      MPI_Bcast(data1, n_occ, MPI_DOUBLE, rootRank, MPI_COMM_WORLD);
-    }
-	  if(n_vir > 0){ 
-			double* data2 = static_cast<double*>(eps_vir);
-      MPI_Bcast(data2, n_vir, MPI_DOUBLE, rootRank, MPI_COMM_WORLD);
-    }
-		double* data3 = static_cast<double*>(eps_ijk);
-    MPI_Bcast(data3, 1, MPI_DOUBLE, rootRank, MPI_COMM_WORLD);
-	}
-	else if(datatype == 3){ 
-	  if(n_occ > 0){ 
-			std::complex<double>* data1 = static_cast<std::complex<double>*>(eps_occ);
-      MPI_Bcast(data1, n_occ, MPI_DOUBLE_COMPLEX, rootRank, MPI_COMM_WORLD);
-    }
-	  if(n_vir > 0){ 
-			std::complex<double>* data2 = static_cast<std::complex<double>*>(eps_vir);
-      MPI_Bcast(data2, n_vir, MPI_DOUBLE_COMPLEX, rootRank, MPI_COMM_WORLD);
-		}
-		std::complex<double>* data3 = static_cast<std::complex<double>*>(eps_ijk);
-    MPI_Bcast(data3, 1, MPI_DOUBLE_COMPLEX, rootRank, MPI_COMM_WORLD);
-	}
-  
-  //worker scales tensor with denominators
+
+  MPI_Datatype mpi_type = (datatype == 3) ? MPI_DOUBLE_COMPLEX : MPI_DOUBLE;
+  for(size_t v = 0; v < vec_len.size(); v++){
+    if(vec_len[v] > 0) MPI_Bcast(vecs[v], (int)vec_len[v], mpi_type, rootRank, MPI_COMM_WORLD);
+  }
+  if(nmode > 0) MPI_Bcast(weights, nmode, mpi_type, rootRank, MPI_COMM_WORLD);
+  MPI_Bcast(shift, 1, mpi_type, rootRank, MPI_COMM_WORLD);
+
+  //workers divide the tensor
   if(rank == rootRank) waitWorkersFinished();
   return 0;
 }

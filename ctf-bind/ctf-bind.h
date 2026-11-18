@@ -44,8 +44,9 @@ extern "C" {
   int distributed_initialize_tensor(TAPP_tensor_info info, void* init_val);
   int distributed_copy_tensor(TAPP_tensor_info dest, TAPP_tensor_info src);
   int distributed_reshape_tensor(TAPP_tensor_info dest, TAPP_tensor_info src, int nmode, int64_t* extents);
-  int distributed_scale_with_denominators(TAPP_tensor_info info, 
-		                  const int n_occ, const int n_vir, void* eps_occ, void* eps_vir, void* eps_ijk);
+  int distributed_divide_by_diagonal_sum(TAPP_tensor_info info,
+		                  int nvec, const int64_t* vec_len, const void** vecs,
+		                  const int* vec_of_mode, const void* weights, const void* shift);
 
   int sctest(TAPP_tensor_info info);
 

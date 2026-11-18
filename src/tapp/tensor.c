@@ -182,9 +182,94 @@ TAPP_error TAPP_copy_tensor(TAPP_tensor_info dest, TAPP_tensor_info src){
     return distributed_copy_tensor(dest, src);
 }
 
+/* Local reference implementation of TAPP_divide_by_diagonal_sum for one data type:
+ * loop over all elements of T (first index fastest), accumulate the diagonal sum and divide. */
+#define TAPP_DIVIDE_BY_DIAGONAL_SUM_LOCAL(TYPE)                                         \
+    {                                                                                   \
+        TYPE* t = (TYPE*)T;                                                             \
+        const TYPE* w = (const TYPE*)weights;                                           \
+        const TYPE s = *(const TYPE*)shift;                                             \
+        for (int64_t e = 0; e < size; e++) {                                            \
+            TYPE denom = s;                                                             \
+            int64_t offset = 0;                                                         \
+            for (int m = 0; m < nmode; m++) {                                           \
+                denom += w[m] * ((const TYPE*)vecs[vec_of_mode[m]])[idx[m]];            \
+                offset += idx[m] * strides[m];                                          \
+            }                                                                           \
+            t[offset] = t[offset] / denom;                                              \
+            for (int m = 0; m < nmode; m++) {                                           \
+                if (++idx[m] < extents[m]) break;                                       \
+                idx[m] = 0;                                                             \
+            }                                                                           \
+        }                                                                               \
+    }
+
+TAPP_error TAPP_divide_by_diagonal_sum(TAPP_tensor_info info, void* T,
+                                 int nvec, const int64_t* vec_len, const void** vecs,
+                                 const int* vec_of_mode, const void* weights, const void* shift){
+    struct tensor_info* info_ptr = (struct tensor_info*)info;
+    int nmode = info_ptr->nmode;
+    const int64_t* extents = info_ptr->extents;
+    const int64_t* strides = info_ptr->strides;
+    TAPP_datatype type = info_ptr->type;
+
+    // every index must use an existing vector whose length equals the extent of the index
+    for (int m = 0; m < nmode; m++) {
+        int v = vec_of_mode[m];
+        if (v < 0 || v >= nvec || vec_len[v] != extents[m]) return 41;
+    }
+
+    if (T == NULL) {
+        // distributed copy (CTF workers)
+        if (type != TAPP_F64 && type != TAPP_C64) return 42;
+        return distributed_divide_by_diagonal_sum(info, nvec, vec_len, vecs, vec_of_mode, weights, shift);
+    }
+
+    // local data at T
+    int64_t size = 1;
+    for (int m = 0; m < nmode; m++) size *= extents[m];
+    int64_t* idx = calloc(nmode > 0 ? nmode : 1, sizeof(int64_t));
+    TAPP_error err = 0;
+    switch (type) {
+    case TAPP_F32: TAPP_DIVIDE_BY_DIAGONAL_SUM_LOCAL(float)          break;
+    case TAPP_F64: TAPP_DIVIDE_BY_DIAGONAL_SUM_LOCAL(double)         break;
+    case TAPP_C32: TAPP_DIVIDE_BY_DIAGONAL_SUM_LOCAL(float complex)  break;
+    case TAPP_C64: TAPP_DIVIDE_BY_DIAGONAL_SUM_LOCAL(double complex) break;
+    default: err = 42;
+    }
+    free(idx);
+    return err;
+}
+
 TAPP_error TAPP_scale_with_denominators(TAPP_tensor_info info,
                                  const int n_occ, const int n_vir, void* eps_occ, void* eps_vir, void* eps_ijk){
-    return distributed_scale_with_denominators(info, n_occ, n_vir, eps_occ, eps_vir, eps_ijk);
+    // Deprecated coupled-cluster form, see tensor.h. Infer which indices are occupied as the
+    // CTF worker did before: even order only; T(a,b,...,i,j,...) unless the last extent differs
+    // from n_occ, in which case the lambda layout L(i,j,...,a,b,...) is assumed.
+    struct tensor_info* info_ptr = (struct tensor_info*)info;
+    int nmode = info_ptr->nmode;
+    if (nmode == 0 || nmode % 2 != 0) return 40;
+    if (info_ptr->type != TAPP_F64 && info_ptr->type != TAPP_C64) return 42;
+
+    int lambda = (info_ptr->extents[nmode-1] != n_occ);
+    int* vec_of_mode = malloc(nmode * sizeof(int));
+    double* weights_r = malloc(nmode * sizeof(double));
+    double complex* weights_c = malloc(nmode * sizeof(double complex));
+    for (int m = 0; m < nmode; m++) {
+        int virtual_index = ((m < nmode/2) != lambda);       // virtual first for T, occupied first for lambda
+        vec_of_mode[m] = virtual_index ? 1 : 0;               // vector 0: eps_occ, vector 1: eps_vir
+        weights_r[m]   = virtual_index ? -1.0 : 1.0;          // + occupied, - virtual
+        weights_c[m]   = weights_r[m];
+    }
+    int64_t vec_len[2] = {n_occ, n_vir};
+    const void* vecs[2] = {eps_occ, eps_vir};
+    const void* weights = (info_ptr->type == TAPP_F64) ? (const void*)weights_r : (const void*)weights_c;
+
+    TAPP_error err = TAPP_divide_by_diagonal_sum(info, NULL, 2, vec_len, vecs, vec_of_mode, weights, eps_ijk);
+    free(vec_of_mode);
+    free(weights_r);
+    free(weights_c);
+    return err;
 }
 
 TAPP_error TAPP_reshape_tensor(TAPP_tensor_info dest, TAPP_tensor_info src, int nmode, int64_t* dimensions){

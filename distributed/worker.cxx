@@ -526,173 +526,99 @@ int destructTensor_(World& dw, std::map<std::string, std::unique_ptr<Tensor<>>>&
   return 0;
 }
 
-int scaleWithDenominators_(World& dw, std::map<std::string, std::unique_ptr<Tensor<>>>& tensorR, std::map<std::string, std::unique_ptr<Tensor<std::complex<double>>>>& tensorC){
-  std::string uuid;
-  int datatype_tapp, n_occ, n_vir;
+// Divide a tensor elementwise by a diagonal sum (see TAPP_divide_by_diagonal_sum):
+//   T(p_1..p_n) <- T(p_1..p_n) / ( shift + sum_m weights[m] * vecs[vec_of_mode[m]][p_m] )
+template <typename T>
+static void divideByDiagonalSumT(World& dw, Tensor<T>& tens, int datatype_tapp,
+                                 const std::vector<int64_t>& vec_len, const std::vector<int>& vec_of_mode){
+  int nvec  = (int)vec_len.size();
+  int nmode = (int)vec_of_mode.size();
 
-  scaleWithDenominatorsPart1(uuid, n_occ, n_vir);
-  
+  // receive the vectors, the weights and the shift from rank 0
+  std::vector<std::vector<T>> vecs(nvec);
+  std::vector<void*> vec_ptrs(nvec);
+  for(int v = 0; v < nvec; v++){
+    vecs[v].resize(vec_len[v]);
+    vec_ptrs[v] = vecs[v].data();
+  }
+  std::vector<T> weights(nmode);
+  T shift;
+  waitWorkersFinished();
+  divideByDiagonalSumPart2(datatype_tapp, vec_len, nmode, vec_ptrs.data(), weights.data(), &shift);
+
+  // one index letter per tensor index
+  const std::string letters = "abcdefghijklmnopqrstuvwxyz";
+  std::string idx_ = letters.substr(0, nmode);
+  const char * idx = idx_.c_str();
+
+  // denom = shift + sum_m weights[m] * vec_m(p_m), with vec_m distributed as a 1-index tensor
+  Tensor<T> denom(tens);
+  denom = shift;
+  int shape[1] = {NS};
+  for(int m = 0; m < nmode; m++){
+    const std::vector<T>& vec = vecs[vec_of_mode[m]];
+    int64_t len[1] = {(int64_t)vec.size()};
+    Tensor<T> vm(1, len, shape, dw);
+    int64_t numel, * indices;
+    T * values;
+    vm.get_local_data(&numel, &indices, &values);
+    for(int64_t e = 0; e < numel; e++) values[e] = weights[m] * vec[indices[e]];
+    vm.write(numel, indices, values);
+    free(indices);
+    delete[] values;
+
+    std::string l = idx_.substr(m, 1);
+    denom[idx] += vm[l.c_str()];
+    vm.free_self();
+  }
+  Transform<T> div([](T & b){ b = T(1.0) / b; });
+  div(denom[idx]);
+  tens[idx] = tens[idx] * denom[idx];
+  denom.free_self();
+}
+
+int divideByDiagonalSum_(World& dw, std::map<std::string, std::unique_ptr<Tensor<>>>& tensorR, std::map<std::string, std::unique_ptr<Tensor<std::complex<double>>>>& tensorC){
+  std::string uuid;
+  int datatype_tapp = 0;
+  std::vector<int64_t> vec_len;
+  std::vector<int> vec_of_mode;
+
+  divideByDiagonalSumPart1(uuid, datatype_tapp, vec_len, vec_of_mode);
+
   int order = 0;
-  bool lambda = true;
-  if(tensorR.find(uuid) != tensorR.end()) {
-  	datatype_tapp = 1; 
-  	order = tensorR[uuid]->order;
-    if(tensorR[uuid]->lens[order-1] == n_occ) lambda = false;
+  const int64_t * lens = nullptr;
+  if(datatype_tapp == 1 && tensorR.find(uuid) != tensorR.end()) {
+    order = tensorR[uuid]->order;
+    lens  = tensorR[uuid]->lens;
   }
-  else if(tensorC.find(uuid) != tensorC.end()) {
-  	datatype_tapp = 3;  
-  	order = tensorC[uuid]->order;
-    if(tensorC[uuid]->lens[order-1] == n_occ) lambda = false;
+  else if(datatype_tapp == 3 && tensorC.find(uuid) != tensorC.end()) {
+    order = tensorC[uuid]->order;
+    lens  = tensorC[uuid]->lens;
   }
-  else { std::cout << "ERROR: Attempting to destruct nonexisting tensor. uuid: " << uuid << std::endl; exit(404); }
+  else { std::cout << "ERROR: divideByDiagonalSum on a nonexisting tensor or unsupported data type. uuid: " << uuid << std::endl; exit(404); }
+
+  // rank 0 checks this already; check again so that a wrong call fails here with a
+  // clear message instead of producing wrong numbers
+  if((int)vec_of_mode.size() != order || order > 26) {
+    std::cout << "ERROR: divideByDiagonalSum: " << vec_of_mode.size() << " indices given for a tensor of order " << order << std::endl;
+    exit(406);
+  }
+  std::string map_str;
+  for(int m = 0; m < order; m++){
+    int v = vec_of_mode[m];
+    if(v < 0 || v >= (int)vec_len.size() || vec_len[v] != lens[m]) {
+      std::cout << "ERROR: divideByDiagonalSum: index " << m << " (extent " << lens[m]
+                << ") uses vector " << v << ", which does not exist or has another length" << std::endl;
+      exit(406);
+    }
+    map_str += std::to_string(v);
+  }
 
   if(dw.rank == 0)
-    std::cout << "Using scaleWithDenominators. lambda: " << lambda  << std::endl;
+    std::cout << "Using divideByDiagonalSum. vector of each index: " << map_str << std::endl;
 
-	std::string idx_ = "";
-	if(order == 2) {
-		if(!lambda) idx_ = "ai";
-		else idx_ = "ia"; //lambda
-	}
-	else if(order == 4) {
-		if(!lambda) idx_ = "abij";
-		else idx_ = "ijab"; //lambda
-	}
-	else if(order == 6) {
-		if(!lambda) idx_ = "abcijk";
-		else idx_ = "ijkabc"; //lambda
-	}
-	else if(order == 8) {
-		if(!lambda) idx_ = "abcdijkl";
-		else idx_ = "ijklabcd"; //lambda
-	}
-	else if(order == 10) {
-		if(!lambda) idx_ = "abcdeijklm";
-		else idx_ = "ijklmabcde"; //lambda
-	} 
-
-  int64_t* extentso = new int64_t[1];
-  extentso[0] = n_occ;
-  //std::cout << "n_occ: " << n_occ << std::endl;
-  int64_t* extentsv = new int64_t[1];
-  extentsv[0] = n_vir;
-  //std::cout << "n_vir: " << n_vir << std::endl;
-  int* shape = new int[1];
-  shape[0] = NS;
-  //* Creates a distributed tensor initialized to zero
-  switch (datatype_tapp) { // tapp_datatype
-    case 1://TAPP_R64:
-      {
-        Tensor<> eps_occ_t = Tensor<>(1, extentso, shape, dw);
-        Tensor<> eps_vir_t = Tensor<>(1, extentsv, shape, dw);
-        eps_occ_t.set_name("eps_occ_t");
-        eps_vir_t.set_name("eps_vir_t");
- 	      double* eps_occ = new double[n_occ];
- 	      double* eps_vir = new double[n_vir];
- 	      double* eps_ijk = new double[1];
-        waitWorkersFinished();
-        scaleWithDenominatorsPart2(n_occ, n_vir, eps_occ, eps_vir, eps_ijk, datatype_tapp);
-    
-        int64_t  numelo, * indiceso;
-        double * valueso;
-        int64_t  numelv, * indicesv;
-        double * valuesv;
-        eps_occ_t.get_local_data(&numelo, &indiceso, &valueso);
-        eps_vir_t.get_local_data(&numelv, &indicesv, &valuesv);
-        for(int i = 0; i<numelo; i++) valueso[i] = eps_occ[indiceso[i]];
-        for(int i = 0; i<numelv; i++) valuesv[i] = eps_vir[indicesv[i]];
-        eps_occ_t.write(numelo, indiceso, valueso);
-        eps_vir_t.write(numelv, indicesv, valuesv);
-        
-  	    Tensor<> denom(*tensorR[uuid]);
-        denom = eps_ijk[0];
-
-        const char * idx = idx_.c_str();
-				for(int i=0;i<order/2;i++){
-		          if(!lambda){
-                    denom[idx] += eps_occ_t[idx_.substr(order-i-1,1).c_str()];
-                    denom[idx] -= eps_vir_t[idx_.substr(i,1).c_str()];
-                  }
-                  else { 
-                    denom[idx] -= eps_vir_t[idx_.substr(order-i-1,1).c_str()];
-                    denom[idx] += eps_occ_t[idx_.substr(i,1).c_str()];
-                  }
-				}
-        Transform<> div([](double & b){ b=1./b; });
-        div(denom[idx]);
-        (*tensorR[uuid])[idx] = (*tensorR[uuid])[idx] * denom[idx];
-
-        denom.free_self();
-        eps_occ_t.free_self();
-        eps_vir_t.free_self();
-        delete[] eps_occ;
-        delete[] eps_vir;
-        delete[] eps_ijk;
-  			free(indiceso);
-  			free(indicesv);
-  			delete[] valueso;
-  			delete[] valuesv;
-      }
-    break;
-    case 3://TAPP_C64:
-      {
-       
-        Tensor<std::complex<double>> eps_occ_t = Tensor<std::complex<double>>(1, extentso, shape, dw);
-        Tensor<std::complex<double>> eps_vir_t = Tensor<std::complex<double>>(1, extentsv, shape, dw);
-        eps_occ_t.set_name("eps_occ_t");
-        eps_vir_t.set_name("eps_vir_t");
- 	      std::complex<double>* eps_occ = new std::complex<double>[n_occ];
- 	      std::complex<double>* eps_vir = new std::complex<double>[n_vir];
- 	      std::complex<double>* eps_ijk = new std::complex<double>[1];
-        waitWorkersFinished();
-        scaleWithDenominatorsPart2(n_occ, n_vir, eps_occ, eps_vir, eps_ijk, datatype_tapp);
-    
-        int64_t  numelo, * indiceso;
-        std::complex<double> * valueso;
-        int64_t  numelv, * indicesv;
-        std::complex<double> * valuesv;
-        eps_occ_t.get_local_data(&numelo, &indiceso, &valueso);
-        eps_vir_t.get_local_data(&numelv, &indicesv, &valuesv);
-        for(int i = 0; i<numelo; i++) valueso[i] = eps_occ[indiceso[i]];
-        for(int i = 0; i<numelv; i++) valuesv[i] = eps_vir[indicesv[i]];
-        eps_occ_t.write(numelo, indiceso, valueso);
-        eps_vir_t.write(numelv, indicesv, valuesv);
-        
-  	    Tensor<std::complex<double>> denom(*tensorC[uuid]);
-        denom = eps_ijk[0];
-
-        const char * idx = idx_.c_str();
-				for(int i=0;i<order/2;i++){
-		          if(!lambda){
-                    denom[idx] += eps_occ_t[idx_.substr(order-i-1,1).c_str()];
-                    denom[idx] -= eps_vir_t[idx_.substr(i,1).c_str()];
-                  }
-                  else { 
-                    denom[idx] -= eps_vir_t[idx_.substr(order-i-1,1).c_str()];
-                    denom[idx] += eps_occ_t[idx_.substr(i,1).c_str()];
-                  }
-				}
-        Transform<std::complex<double>> div([](std::complex<double> & b){ b=1./b; });
-        div(denom[idx]);
-        (*tensorC[uuid])[idx] = (*tensorC[uuid])[idx] * denom[idx];
-
-        denom.free_self();
-        eps_occ_t.free_self();
-        eps_vir_t.free_self();
-        delete[] eps_occ;
-        delete[] eps_vir;
-        delete[] eps_ijk;
-  			free(indiceso);
-  			free(indicesv);
-  			delete[] valueso;
-  			delete[] valuesv;
-      }
-    break;
-  } 
-
-  delete[] shape;
-  delete[] extentso;
-  delete[] extentsv;
+  if(datatype_tapp == 1) divideByDiagonalSumT(dw, *tensorR[uuid], datatype_tapp, vec_len, vec_of_mode);
+  else                   divideByDiagonalSumT(dw, *tensorC[uuid], datatype_tapp, vec_len, vec_of_mode);
 
   waitWorkersFinished();
   return 0;
@@ -930,8 +856,8 @@ int main(int argc, char ** argv){
       else if(message == "destructTensor"){
         ierr = destructTensor_(dw, tensorR, tensorC);
       }
-      else if(message == "scaleWithDenominators"){
-        ierr = scaleWithDenominators_(dw, tensorR, tensorC);
+      else if(message == "divideByDiagonalSum"){
+        ierr = divideByDiagonalSum_(dw, tensorR, tensorC);
       }
       else if(message == "initializeWorker"){
         run = true;

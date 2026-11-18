@@ -63,6 +63,15 @@ size_t TAPP_explain_error(TAPP_error error,
     case 14:
         error_message = "Extents can not be negative.";
         break;
+    case 40:
+        error_message = "Scaling with denominators: the occupied/virtual role of each index cannot be inferred for a tensor of odd order; use TAPP_divide_by_diagonal_sum.";
+        break;
+    case 41:
+        error_message = "Divide by diagonal sum: a vector number is out of range, or a vector length does not match the extent of its index.";
+        break;
+    case 42:
+        error_message = "Divide by diagonal sum: data type not supported by this back end.";
+        break;
     default:
         break;
     }

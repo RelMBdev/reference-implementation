@@ -276,19 +276,21 @@ extern "C" {
     return 0;
   }
 
-  int distributed_scale_with_denominators(TAPP_tensor_info info, 
-		                  const int n_occ, const int n_vir, void* eps_occ, void* eps_vir, void* eps_ijk){
-    int uuid_len = TAPP_get_uuid_len(info); 
+  int distributed_divide_by_diagonal_sum(TAPP_tensor_info info,
+		                  int nvec, const int64_t* vec_len, const void** vecs,
+		                  const int* vec_of_mode, const void* weights, const void* shift){
+    int uuid_len = TAPP_get_uuid_len(info);
     char* uuid_ = new char[uuid_len + 1];
     int ierr = TAPP_get_uuid(info, uuid_, uuid_len);
     std::string uuid(uuid_);
-    
-    TAPP_datatype datatype_tapp = TAPP_get_datatype(info);
-    int n_occ_ = n_occ;
-    int n_vir_ = n_vir;
 
-    scaleWithDenominatorsPart1(uuid, n_occ_, n_vir_);
-    scaleWithDenominatorsPart2(n_occ_, n_vir_, eps_occ, eps_vir, eps_ijk, datatype_tapp);
+    int datatype_tapp = TAPP_get_datatype(info);
+    std::vector<int64_t> vec_len_(vec_len, vec_len + nvec);
+    std::vector<int> vec_of_mode_(vec_of_mode, vec_of_mode + TAPP_get_nmodes(info));
+
+    divideByDiagonalSumPart1(uuid, datatype_tapp, vec_len_, vec_of_mode_);
+    divideByDiagonalSumPart2(datatype_tapp, vec_len_, (int)vec_of_mode_.size(),
+                             const_cast<void**>(vecs), const_cast<void*>(weights), const_cast<void*>(shift));
 
     delete[] uuid_;
     return 0;
@@ -400,7 +402,13 @@ extern "C" {
 				for(int i=0; i<extents[nmodes-1]; i++ ) occ[i] = dis(gen);
 				for(int i=0; i<extents[0]; i++ ) vir[i] = dis(gen);
 			  std::complex<double> eps_ijk = 0.0;
-			  ierr = distributed_scale_with_denominators(info, extents[nmodes-1], extents[0], occ, vir,  &eps_ijk);
+			  // layout T(a,i) or T(a,b,i,j): virtual indices first (vector 1, weight -1), then occupied (vector 0, weight +1)
+			  int vec_of_mode[4];
+			  std::complex<double> weights[4];
+			  for(int m=0; m<nmodes; m++) { vec_of_mode[m] = (m < nmodes/2) ? 1 : 0; weights[m] = (m < nmodes/2) ? -1.0 : 1.0; }
+			  int64_t vec_len[2] = {extents[nmodes-1], extents[0]};
+			  const void* vecs[2] = {occ, vir};
+			  ierr = distributed_divide_by_diagonal_sum(info, 2, vec_len, vecs, vec_of_mode, weights, &eps_ijk);
         std::cout << " done  --------------------- " <<  std::endl;
       }
     }
